@@ -1,0 +1,151 @@
+import { useEffect, useRef } from "react";
+import { useProcessStore, ProcessMetrics } from "../store/useProcessStore";
+import i18n from '../i18n/i18n';
+import { translateApiError } from "../utils/nrc-error-translations";
+import { EventType, ProcessMetricsPayload, MinecraftProcessExitedPayload } from "../types/events";
+import { ProcessState } from "../types/processState";
+import { useTauriEvent } from "./useTauriEvent";
+
+// Launch status events that should be logged
+const LAUNCH_STATUS_EVENTS = new Set([
+  EventType.InstallingJava,
+  EventType.DownloadingLibraries,
+  EventType.ExtractingNatives,
+  EventType.DownloadingAssets,
+  EventType.ReusingMinecraftAssets,
+  EventType.CopyingInitialData,
+  EventType.DownloadingNoRiskClientAssets,
+  EventType.DownloadingClient,
+  EventType.InstallingFabric,
+  EventType.InstallingQuilt,
+  EventType.InstallingForge,
+  EventType.InstallingNeoForge,
+  EventType.PatchingForge,
+  EventType.DownloadingMods,
+  EventType.SyncingMods,
+  EventType.LaunchingMinecraft,
+]);
+
+interface StateEventPayload {
+  event_type: string;
+  event_id: string;
+  target_id: string | null;
+  message: string;
+  progress: number | null;
+  error: string | null;
+}
+
+/**
+ * Hook to subscribe to Minecraft process events from Tauri backend.
+ * Automatically updates the process store with logs and process state changes.
+ *
+ * @param options.autoFetch - Whether to fetch processes on mount (default: true)
+ */
+export function useProcessEvents(options: {
+  autoFetch?: boolean;
+} = {}) {
+  const { autoFetch = true } = options;
+
+  const fetchProcesses = useProcessStore((state) => state.fetchProcesses);
+  const updateMetrics = useProcessStore((state) => state.updateMetrics);
+  const markProcessStopped = useProcessStore((state) => state.markProcessStopped);
+  const addLauncherLog = useProcessStore((state) => state.addLauncherLog);
+  const clearLauncherLogs = useProcessStore((state) => state.clearLauncherLogs);
+
+  // Track which profiles have started a new launch (to clear old MC logs)
+  const launchStartedForProfile = useRef<Set<string>>(new Set());
+
+  useEffect(() => {
+    // Fetch initial processes
+    if (autoFetch) {
+      fetchProcesses();
+    }
+  }, [autoFetch, fetchProcesses]);
+
+  useTauriEvent<StateEventPayload>("state_event", (payload) => {
+    // Handle process state updates
+    if (payload.event_type === EventType.MinecraftProcessExited && payload.target_id) {
+      try {
+        // Parse the exit payload to get process metadata
+        const exitPayload: MinecraftProcessExitedPayload = JSON.parse(payload.message);
+
+        if (exitPayload.process_metadata) {
+          // Update the state to Stopped or Crashed before storing
+          const updatedMetadata = { ...exitPayload.process_metadata };
+          if (exitPayload.success) {
+            updatedMetadata.state = "Stopped" as ProcessState;
+          } else {
+            updatedMetadata.state = { Crashed: `Exit code: ${exitPayload.exit_code}` } as ProcessState;
+          }
+
+          // Store in stoppedProcesses for UI retention
+          markProcessStopped(payload.target_id, updatedMetadata);
+        }
+      } catch (e) {
+        console.error("[useProcessEvents] Failed to parse exit payload:", e);
+      }
+
+      // Refetch processes to sync with backend
+      fetchProcesses();
+    }
+
+    // Handle launch successful
+    if (payload.event_type === EventType.LaunchSuccessful && payload.target_id) {
+      addLauncherLog(payload.target_id, i18n.t('launch.minecraft_started'));
+      // Reset tracking for this profile
+      launchStartedForProfile.current.delete(payload.target_id);
+      // Refetch processes to get the new running process, then auto-switch to it
+      const profileId = payload.target_id;
+      fetchProcesses().then(() => {
+        const newProcess = useProcessStore.getState().processes
+          .filter(p => p.profile_id === profileId)
+          .sort((a, b) =>
+            new Date(b.start_time).getTime() - new Date(a.start_time).getTime()
+          )[0];
+        if (newProcess) {
+          useProcessStore.getState().selectProcess(newProcess.id);
+        }
+      });
+    }
+
+    // Handle error events
+    if (payload.event_type === EventType.Error && payload.target_id) {
+      addLauncherLog(payload.target_id, i18n.t('launch.error', { error: payload.message ? translateApiError(payload.message) : i18n.t('common.unknown_error') }));
+      // Reset launch tracking on error
+      launchStartedForProfile.current.delete(payload.target_id);
+    }
+
+    // Handle launch status events (downloading, installing, etc.)
+    if (LAUNCH_STATUS_EVENTS.has(payload.event_type as EventType) && payload.target_id && payload.message) {
+      const profileId = payload.target_id;
+
+      // On first launch event for this profile, clear old logs
+      if (!launchStartedForProfile.current.has(profileId)) {
+        launchStartedForProfile.current.add(profileId);
+
+        // Clear old launcher logs
+        clearLauncherLogs(profileId);
+      }
+
+      addLauncherLog(profileId, payload.message);
+    }
+
+    // Handle process metrics update
+    if (payload.event_type === EventType.ProcessMetricsUpdate && payload.target_id) {
+      try {
+        const metricsData: ProcessMetricsPayload = JSON.parse(payload.message);
+        const metrics: ProcessMetrics = {
+          processId: metricsData.process_id,
+          memoryBytes: metricsData.memory_bytes,
+          cpuPercent: metricsData.cpu_percent,
+          timestamp: new Date(metricsData.timestamp),
+        };
+        updateMetrics(payload.target_id, metrics);
+      } catch (e) {
+        console.error("[useProcessEvents] Failed to parse metrics payload:", e);
+      }
+    }
+  });
+
+  return { processes: useProcessStore((state) => state.processes) };
+}

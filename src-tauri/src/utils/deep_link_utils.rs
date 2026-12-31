@@ -1,0 +1,197 @@
+use log::{error, info, warn};
+use serde::Serialize;
+use std::sync::Mutex;
+use crate::utils::window_focus::bring_to_front;
+use tauri::{AppHandle, Emitter, Manager};
+use url::Url;
+
+#[derive(Clone, Serialize)]
+pub struct AuthBridgeRequest {
+    pub session_id: String,
+}
+
+#[derive(Clone, Serialize)]
+pub struct TwitchDeepLinkRequest {
+    pub action: String,
+}
+
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SupportDeepLinkRequest {
+    pub code: String,
+}
+
+pub const SUPPORT_REQUEST_EVENT: &str = "deep-link-support-request";
+
+#[derive(Clone, Serialize, Debug)]
+#[serde(rename_all = "camelCase")]
+pub struct PendingDeepLinkEvent {
+    pub event: String,
+    pub payload: serde_json::Value,
+}
+
+#[derive(Default)]
+struct PendingDeepLinksInner {
+    frontend_ready: bool,
+    events: Vec<PendingDeepLinkEvent>,
+}
+
+#[derive(Default)]
+pub struct PendingDeepLinks {
+    inner: Mutex<PendingDeepLinksInner>,
+}
+
+impl PendingDeepLinks {
+    pub fn take(&self) -> Vec<PendingDeepLinkEvent> {
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        guard.frontend_ready = true;
+        std::mem::take(&mut guard.events)
+    }
+
+    pub fn queue_if_not_ready(&self, event: &str, payload: serde_json::Value) -> bool {
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.frontend_ready {
+            return false;
+        }
+        guard.events.retain(|e| e.event != event);
+        guard.events.push(PendingDeepLinkEvent {
+            event: event.to_string(),
+            payload,
+        });
+        true
+    }
+}
+
+fn deliver<S: Serialize + Clone>(app_handle: &AppHandle, event: &str, payload: S) {
+    if let Some(pending) = app_handle.try_state::<PendingDeepLinks>() {
+        match serde_json::to_value(&payload) {
+            Ok(value) => {
+                if pending.queue_if_not_ready(event, value) {
+                    info!("[DeepLink] Frontend not ready yet, queued '{}'", event);
+                    return;
+                }
+            }
+            Err(e) => warn!("[DeepLink] Could not serialize '{}' payload: {}", event, e),
+        }
+    }
+    if let Err(e) = app_handle.emit(event, payload) {
+        warn!("[DeepLink] Failed to emit '{}': {}", event, e);
+    }
+}
+
+/// Handles incoming deep link URLs.
+/// Parses the URL scheme and dispatches to the appropriate handler.
+pub async fn handle_deep_link(app_handle: &AppHandle, urls: Vec<Url>) {
+    for url in urls {
+        info!(
+            "[DeepLink] Received URL: {}://{}{}",
+            url.scheme(),
+            url.host_str().unwrap_or_default(),
+            url.path()
+        );
+
+        if url.scheme() != "norisk" {
+            warn!("[DeepLink] Ignoring URL with unknown scheme: {}", url.scheme());
+            continue;
+        }
+
+        match url.host_str() {
+            Some("auth") => {
+                if url.path() == "/bridge" {
+                    handle_auth_bridge(app_handle, &url);
+                } else {
+                    warn!("[DeepLink] Unknown auth path: {}", url.path());
+                }
+            }
+            Some("twitch") => handle_twitch_deep_link(app_handle, &url).await,
+            Some("support") => match url.path() {
+                "/request" => handle_support_request(app_handle, &url),
+                path => warn!("[DeepLink] Unknown support path: {}", path),
+            },
+            Some(host) => {
+                warn!("[DeepLink] Unknown deep link host: {}", host);
+            }
+            None => {
+                warn!(
+                    "[DeepLink] Deep link URL has no host (scheme {}, path {})",
+                    url.scheme(),
+                    url.path()
+                );
+            }
+        }
+    }
+}
+
+fn handle_support_request(app_handle: &AppHandle, url: &Url) {
+    let raw_code = url
+        .query_pairs()
+        .find(|(key, _)| key == "code")
+        .map(|(_, value)| value.to_string());
+
+    let Some(code) = raw_code.as_deref().and_then(crate::support::normalize_code) else {
+        warn!("[DeepLink] Support request link with missing or invalid code ignored");
+        return;
+    };
+
+    info!("[DeepLink] Support request received");
+    focus_main_window(app_handle);
+    deliver(app_handle, SUPPORT_REQUEST_EVENT, SupportDeepLinkRequest { code });
+}
+
+async fn handle_twitch_deep_link(app_handle: &AppHandle, url: &Url) {
+    let action = match url.path() {
+        "/link" => "link",
+        "/unlink" => "unlink",
+        "/change" => "change",
+        path => {
+            warn!("[DeepLink] Unknown Twitch path: {}", path);
+            return;
+        }
+    };
+    focus_main_window(app_handle);
+    info!("[DeepLink] Twitch {} request received", action);
+    deliver(
+        app_handle,
+        "deep-link-twitch-request",
+        TwitchDeepLinkRequest {
+            action: action.to_string(),
+        },
+    );
+}
+
+pub fn is_deep_link_launch(argv: &[String]) -> bool {
+    argv.iter()
+        .skip(1)
+        .any(|arg| url::Url::parse(arg).is_ok_and(|u| u.scheme() == "norisk"))
+}
+
+fn focus_main_window(app_handle: &AppHandle) {
+    let Some(window) = crate::utils::main_window::window(app_handle) else {
+        return;
+    };
+    if let Err(error) = bring_to_front(&window) {
+        warn!("[DeepLink] Could not focus main window: {}", error);
+    }
+}
+
+fn handle_auth_bridge(app_handle: &AppHandle, url: &Url) {
+    focus_main_window(app_handle);
+
+    let session_id = url
+        .query_pairs()
+        .find(|(key, _)| key == "sessionId")
+        .map(|(_, value)| value.to_string())
+        .filter(|id| !id.is_empty());
+
+    let Some(session_id) = session_id else {
+        error!("[DeepLink] Auth bridge URL missing sessionId parameter");
+        deliver(app_handle, "deep-link-auth-error", ());
+        return;
+    };
+
+    info!(
+        "[DeepLink] Auth bridge request with sessionId: {}",
+        crate::utils::security_utils::mask_identifier(&session_id)
+    );
+    deliver(app_handle, "deep-link-auth-request", AuthBridgeRequest { session_id });
+}
