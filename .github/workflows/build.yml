@@ -8,6 +8,13 @@ on:
       - "v*"  # Release on v* tags
   workflow_dispatch: {} # Allow manual dispatch
 
+# The remote repository uses SHA-256 object format, so every git init (including
+# actions/checkout) must select SHA-256 or the fetch of the commit fails.
+env:
+  GIT_CONFIG_COUNT: "1"
+  GIT_CONFIG_KEY_0: "init.defaultObjectFormat"
+  GIT_CONFIG_VALUE_0: "sha256"
+
 jobs:
   # --- JOB 0: Rust tests ---
   test:

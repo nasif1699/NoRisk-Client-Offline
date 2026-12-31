@@ -24,6 +24,12 @@ concurrency:
   group: mobile-${{ github.ref }}
   cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') }}
 
+# The main repository uses SHA-256 object format.
+env:
+  GIT_CONFIG_COUNT: "1"
+  GIT_CONFIG_KEY_0: "init.defaultObjectFormat"
+  GIT_CONFIG_VALUE_0: "sha256"
+
 jobs:
   version:
     runs-on: ubuntu-latest

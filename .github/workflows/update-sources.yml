@@ -7,6 +7,12 @@ on:
       - "yarn.lock"
   workflow_dispatch:
 
+# The main repository uses SHA-256 object format.
+env:
+  GIT_CONFIG_COUNT: "1"
+  GIT_CONFIG_KEY_0: "init.defaultObjectFormat"
+  GIT_CONFIG_VALUE_0: "sha256"
+
 jobs:
   update-sources:
     runs-on: ubuntu-latest
@@ -25,6 +31,8 @@ jobs:
 
       - name: Checkout flatpak-builder-tools
         uses: actions/checkout@v4
+        env:
+          GIT_CONFIG_COUNT: "0"
         with:
           repository: flatpak/flatpak-builder-tools
           path: flatpak-builder-tools
