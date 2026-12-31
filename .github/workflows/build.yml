@@ -492,19 +492,31 @@ jobs:
           # Verschiebe und benenne AppImage um (verwende einfachen Wildcard)
           mv "$APPIMAGE_DIR"/*.AppImage "$APPIMAGE_DIR"/${{ matrix.asset_name_base }}.AppImage
           
-          # Verschiebe und benenne AppImage Signatur um (verwende einfachen Wildcard)
-          mv "$APPIMAGE_DIR"/*.AppImage.sig "$APPIMAGE_DIR"/${{ matrix.asset_name_base }}.AppImage.sig
+          # Verschiebe und benenne AppImage Signatur um (optional: no key in forks)
+          if ls "$APPIMAGE_DIR"/*.AppImage.sig 1> /dev/null 2>&1; then
+            mv "$APPIMAGE_DIR"/*.AppImage.sig "$APPIMAGE_DIR"/${{ matrix.asset_name_base }}.AppImage.sig
+          else
+            echo "No AppImage .sig found, skipping."
+          fi
           
           # Verschiebe und benenne Deb Paket um
           mv "$DEB_DIR"/*.deb "$APPIMAGE_DIR"/${{ matrix.asset_name_base }}.deb
           
-          # Verschiebe und benenne Deb Signatur um
-          mv "$DEB_DIR"/*.deb.sig "$APPIMAGE_DIR"/${{ matrix.asset_name_base }}.deb.sig
+          # Verschiebe und benenne Deb Signatur um (optional)
+          if ls "$DEB_DIR"/*.deb.sig 1> /dev/null 2>&1; then
+            mv "$DEB_DIR"/*.deb.sig "$APPIMAGE_DIR"/${{ matrix.asset_name_base }}.deb.sig
+          else
+            echo "No deb .sig found, skipping."
+          fi
 
           # RPM
           RPM_DIR=${{ matrix.output_path }}/rpm
           mv "$RPM_DIR"/*.rpm "$APPIMAGE_DIR"/${{ matrix.asset_name_base }}.rpm
-          mv "$RPM_DIR"/*.rpm.sig "$APPIMAGE_DIR"/${{ matrix.asset_name_base }}.rpm.sig
+          if ls "$RPM_DIR"/*.rpm.sig 1> /dev/null 2>&1; then
+            mv "$RPM_DIR"/*.rpm.sig "$APPIMAGE_DIR"/${{ matrix.asset_name_base }}.rpm.sig
+          else
+            echo "No rpm .sig found, skipping."
+          fi
 
           echo "Final content of $APPIMAGE_DIR after moves"
           ls -R "$APPIMAGE_DIR" || true
@@ -526,14 +538,18 @@ jobs:
           $ARTIFACT_DIR = "${{ matrix.output_path }}\nsis"
           echo "Listing content of $ARTIFACT_DIR"
           Get-ChildItem -Path $ARTIFACT_DIR -Recurse
-          # Finde die Originalnamen (angenommen nur eine .exe und eine .exe.sig)
+          # Finde die Originalnamen (angenommen nur eine .exe und optional eine .exe.sig)
           $ExeFile = Get-ChildItem -Path $ARTIFACT_DIR -Filter *.exe
           $SigFile = Get-ChildItem -Path $ARTIFACT_DIR -Filter *.exe.sig
 
           # Benenne .exe um
           Move-Item -Path $ExeFile.FullName -Destination "$ARTIFACT_DIR\${{ matrix.asset_name_base }}.exe"
-          # Benenne .exe.sig um
-          Move-Item -Path $SigFile.FullName -Destination "$ARTIFACT_DIR\${{ matrix.asset_name_base }}.exe.sig"
+          # Benenne .exe.sig um (optional: no updater signing key in forks)
+          if ($SigFile) {
+            Move-Item -Path $SigFile.FullName -Destination "$ARTIFACT_DIR\${{ matrix.asset_name_base }}.exe.sig"
+          } else {
+            Write-Host "No .exe.sig found, skipping."
+          }
 
           echo "Final content of $ARTIFACT_DIR after move"
           Get-ChildItem -Path $ARTIFACT_DIR -Recurse
@@ -570,7 +586,11 @@ jobs:
             ASSET="$RENAMED_DIR/${{ matrix.asset_name_base }}-$ARCH"
             cp "$ARTIFACT_DIR_DMG"/*.dmg "$ASSET.dmg"
             cp "$ARTIFACT_DIR_APP/${APP_BASE_NAME}.app.tar.gz" "$ASSET.app.tar.gz"
-            cp "$ARTIFACT_DIR_APP/${APP_BASE_NAME}.app.tar.gz.sig" "$ASSET.app.tar.gz.sig"
+            if ls "$ARTIFACT_DIR_APP/${APP_BASE_NAME}.app.tar.gz.sig" 1> /dev/null 2>&1; then
+              cp "$ARTIFACT_DIR_APP/${APP_BASE_NAME}.app.tar.gz.sig" "$ASSET.app.tar.gz.sig"
+            else
+              echo "No .app.tar.gz.sig found, skipping."
+            fi
           done
           
           echo "Final content of $RENAMED_DIR after move"
