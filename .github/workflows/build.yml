@@ -341,8 +341,36 @@ jobs:
           az logout
           az account clear
 
+      # Signing secrets do not transfer with a repo import. A mapped-but-empty
+      # APPLE_CERTIFICATE is still present in the environment, which makes Tauri
+      # try to import an empty .p12 and fail, so detect the real values once and
+      # branch the macOS build on the result.
+      - name: Detect Apple signing credentials
+        if: matrix.platform == 'macos-latest'
+        id: apple-signing
+        shell: bash
+        env:
+          APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+          APPLE_API_KEY_P8_BASE64: ${{ secrets.APPLE_API_KEY_P8_BASE64 }}
+        run: |
+          if [ -n "$APPLE_CERTIFICATE" ] && [ -n "$APPLE_CERTIFICATE_PASSWORD" ] && [ -n "$APPLE_SIGNING_IDENTITY" ]; then
+            echo "enabled=true" >> "$GITHUB_OUTPUT"
+            if [ -n "$APPLE_API_KEY_P8_BASE64" ]; then
+              echo "notarize=true" >> "$GITHUB_OUTPUT"
+            else
+              echo "notarize=false" >> "$GITHUB_OUTPUT"
+              echo "::warning::APPLE_API_KEY_P8_BASE64 is missing; the macOS app will be signed but not notarized."
+            fi
+          else
+            echo "enabled=false" >> "$GITHUB_OUTPUT"
+            echo "notarize=false" >> "$GITHUB_OUTPUT"
+            echo "::warning::Apple signing secrets are not configured; building an ad-hoc signed macOS app."
+          fi
+
       - name: Prepare macOS notarization credentials
-        if: matrix.platform == 'macos-latest' && startsWith(github.ref, 'refs/tags/')
+        if: matrix.platform == 'macos-latest' && startsWith(github.ref, 'refs/tags/') && steps.apple-signing.outputs.notarize == 'true'
         shell: bash
         env:
           APPLE_API_ISSUER: ${{ secrets.APPLE_API_ISSUER }}
@@ -357,22 +385,47 @@ jobs:
             echo "APPLE_API_KEY_PATH=$KEY_PATH"
           } >> "$GITHUB_ENV"
 
-      # Tauri Action now handles build and sign
+      # Tauri Action now handles build and sign.
+      # Linux always builds here; Windows only on non-tag pushes (tag builds use
+      # the Azure signing + bundle steps further down).
       - name: Build and Sign Tauri App
-        if: ${{ !(matrix.platform == 'windows-latest' && startsWith(github.ref, 'refs/tags/')) }}
+        if: ${{ matrix.platform != 'macos-latest' && !(matrix.platform == 'windows-latest' && startsWith(github.ref, 'refs/tags/')) }}
         uses: tauri-apps/tauri-action@v0
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }} # Wird evtl. intern von Tauri benötigt
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_PRIVATE_KEY }}
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_KEY_PASSWORD }}
           RUSTFLAGS: ${{ matrix.platform == 'ubuntu-22.04' && '-C link-arg=-Wl,--no-as-needed -C link-arg=-layatana-appindicator3 -C link-arg=-Wl,--as-needed' || '' }}
+        with:
+          args: --verbose ${{ matrix.target != '' && format('--target {0}', matrix.target) || '' }} # Füge --target hinzu, wenn es gesetzt ist
+
+      # macOS with a real Developer ID certificate; notarization credentials
+      # were exported above when the APPLE_API_* secrets are present.
+      - name: Build, Sign and Notarize macOS App
+        if: ${{ matrix.platform == 'macos-latest' && steps.apple-signing.outputs.enabled == 'true' }}
+        uses: tauri-apps/tauri-action@v0
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_KEY_PASSWORD }}
           APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
           APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
           APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
         with:
-          # Revert to using packageManager and args
-          args: --verbose ${{ matrix.target != '' && format('--target {0}', matrix.target) || '' }} # Füge --target hinzu, wenn es gesetzt ist
-          packageManager: yarn # Set packageManager to yarn
+          args: --verbose --target universal-apple-darwin
+
+      # macOS without Apple secrets: deliberately omit every APPLE_* variable so
+      # Tauri falls back to bundle.macOS.signingIdentity "-" (ad-hoc) from
+      # tauri.conf.json instead of trying to import an empty certificate.
+      - name: Build macOS App (ad-hoc, no Apple secrets)
+        if: ${{ matrix.platform == 'macos-latest' && steps.apple-signing.outputs.enabled != 'true' }}
+        uses: tauri-apps/tauri-action@v0
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_KEY_PASSWORD }}
+        with:
+          args: --verbose --target universal-apple-darwin
       
       - name: Fix AppImage (Remove Wayland libs & Resign)
         if: matrix.platform == 'ubuntu-22.04'
@@ -585,7 +638,13 @@ jobs:
           for ARCH in arm64 x86_64; do
             ASSET="$RENAMED_DIR/${{ matrix.asset_name_base }}-$ARCH"
             cp "$ARTIFACT_DIR_DMG"/*.dmg "$ASSET.dmg"
-            cp "$ARTIFACT_DIR_APP/${APP_BASE_NAME}.app.tar.gz" "$ASSET.app.tar.gz"
+            # createUpdaterArtifacts is false in tauri.conf.json, so the updater
+            # tarball only exists in builds that enable it; treat it as optional.
+            if ls "$ARTIFACT_DIR_APP/${APP_BASE_NAME}.app.tar.gz" 1> /dev/null 2>&1; then
+              cp "$ARTIFACT_DIR_APP/${APP_BASE_NAME}.app.tar.gz" "$ASSET.app.tar.gz"
+            else
+              echo "No .app.tar.gz found (updater artifacts disabled), skipping."
+            fi
             if ls "$ARTIFACT_DIR_APP/${APP_BASE_NAME}.app.tar.gz.sig" 1> /dev/null 2>&1; then
               cp "$ARTIFACT_DIR_APP/${APP_BASE_NAME}.app.tar.gz.sig" "$ASSET.app.tar.gz.sig"
             else
